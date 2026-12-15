@@ -1,0 +1,172 @@
+name: Build Personal AI Studio (Windows EXE & Auto Release)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+    inputs:
+      bundle_ollama:
+        description: "Also build a standalone ZIP with official Ollama Windows Engine pre-bundled inside"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Detect APP_VERSION from core/storage.py
+        id: app_ver
+        shell: pwsh
+        run: |
+          $ver = (python -c "from core.storage import APP_VERSION; print(APP_VERSION.strip())").Trim()
+          if (-not $ver) {
+            Write-Error "Failed to detect APP_VERSION from core/storage.py"
+            exit 1
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Detected APP_VERSION=$ver -> Release Tag: v$ver"
+
+      - name: Verify Core Modules, Portage Bill Engine, LOP & Updater
+        run: python verify_build.py
+
+      - name: Build Folder App (for Setup Installer)
+        run: pyinstaller --noconfirm PersonalAIStudio.spec
+
+      - name: Build Single-File Portable EXE
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.app_ver.outputs.version }}"
+          pyinstaller --noconfirm --onefile --windowed `
+            --paths=. --paths=portage_bill_studio --paths=maritime_lop_studio `
+            --collect-submodules=maritime_lop_studio --collect-submodules=core --collect-submodules=ui --collect-submodules=portage_bill_studio `
+            --icon=assets/app_icon.ico `
+            --add-data "assets/app_icon.ico;assets" `
+            --add-data "assets/app_icon.png;assets" `
+            --add-data "portage_bill_studio/PORTAGE_BILL_AND_SALARY_SLIP_MV_QUEEN_BAY_NOV_2026_V6.xlsx;portage_bill_studio" `
+            --add-data "portage_bill_studio/app_icon.ico;portage_bill_studio" `
+            --add-data "maritime_lop_studio/templates;maritime_lop_studio/templates" `
+            --hidden-import=pypdf --hidden-import=pdfplumber --hidden-import=docx --hidden-import=openpyxl --hidden-import=reportlab --hidden-import=PIL --hidden-import=sqlite3 --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=portage_bill_studio.form_generator `
+            --exclude-module=tkinter --exclude-module=matplotlib --exclude-module=numpy --exclude-module=pandas `
+            --name "Personal_AI_Studio_Portable_v$ver" app.py
+
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.app_ver.outputs.version }}"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=$ver" installer.iss
+
+      - name: Upload Setup Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Personal-AI-Studio-Windows-Setup-EXE-v${{ steps.app_ver.outputs.version }}
+          path: installer_output/Personal_AI_Studio_Setup_v${{ steps.app_ver.outputs.version }}.exe
+
+      - name: Upload Portable EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Personal-AI-Studio-Portable-EXE-v${{ steps.app_ver.outputs.version }}
+          path: dist/Personal_AI_Studio_Portable_v${{ steps.app_ver.outputs.version }}.exe
+
+      - name: Auto-Publish GitHub Release (on main / master / tag / dispatch)
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.app_ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Personal AI Studio ${{ steps.app_ver.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            installer_output/Personal_AI_Studio_Setup_v${{ steps.app_ver.outputs.version }}.exe
+            dist/Personal_AI_Studio_Portable_v${{ steps.app_ver.outputs.version }}.exe
+
+  build-windows-with-ollama:
+    if: github.event_name == 'workflow_dispatch' && inputs.bundle_ollama == true
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Detect APP_VERSION from core/storage.py
+        id: app_ver
+        shell: pwsh
+        run: |
+          $ver = (python -c "from core.storage import APP_VERSION; print(APP_VERSION.strip())").Trim()
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build Folder App
+        run: pyinstaller --noconfirm PersonalAIStudio.spec
+
+      - name: Download & Bundle Official Ollama Windows Runtime Inside App
+        shell: pwsh
+        run: |
+          $ollamaDir = "dist\PersonalAIStudio\ollama"
+          New-Item -ItemType Directory -Force -Path $ollamaDir | Out-Null
+          $zipPath = "$env:TEMP\ollama-windows-amd64.zip"
+          Write-Host "Downloading official ollama-windows-amd64.zip..."
+          curl.exe -L -f -o $zipPath "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+          Expand-Archive -Path $zipPath -DestinationPath $ollamaDir -Force
+          Remove-Item $zipPath -Force
+          if (-not (Test-Path "$ollamaDir\ollama.exe")) {
+            Write-Error "ollama.exe not found after extracting!"
+            exit 1
+          }
+          Write-Host "Successfully bundled ollama.exe into $ollamaDir"
+
+      - name: Pack Bundled App + Ollama into ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.app_ver.outputs.version }}"
+          Compress-Archive -Path "dist\PersonalAIStudio\*" -DestinationPath "Personal_AI_Studio_v${ver}_With_Ollama_Bundled.zip" -CompressionLevel Fastest
+
+      - name: Upload Bundled App + Ollama Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Personal-AI-Studio-v${{ steps.app_ver.outputs.version }}-With-Ollama-Bundled
+          path: Personal_AI_Studio_v${{ steps.app_ver.outputs.version }}_With_Ollama_Bundled.zip
+
+      - name: Attach Ollama-Bundled ZIP to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.app_ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Personal AI Studio ${{ steps.app_ver.outputs.tag }}
+          make_latest: true
+          files: |
+            Personal_AI_Studio_v${{ steps.app_ver.outputs.version }}_With_Ollama_Bundled.zip
